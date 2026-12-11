@@ -58,8 +58,8 @@ export default function Auth() {
   return <main className="auth-page"><form className="auth-card" onSubmit={submit}>
     <p className="eyebrow">ADVANCED RAG · PRIVATE WORKSPACE</p>
     <h1>{changing ? "Change your password" : "Sign in to Advanced Rag"}</h1>
-    {!session ? <p>Connecting to the workspace…</p> : session.configured === false ?
-      <p>The workspace administrator needs to configure the owner password before you can sign in.</p> : <>
+    {!session ? <p>Connecting to the local workspace…</p> : session.configured === false ?
+      <p>The owner account has not been configured. Run the local owner setup command from the project README.</p> : <>
         <label htmlFor="owner-password">{changing ? "Current password" : "Password"}</label>
         <input id="owner-password" type="password" autoComplete="current-password" required maxLength={128}
           value={password} onChange={e => setPassword(e.target.value)} autoFocus />
@@ -71,5 +71,6 @@ export default function Auth() {
       </>}
     {error && <p role="alert">{error}</p>}
     {!session && error && <button type="button" onClick={() => void refresh()}>Retry connection</button>}
+    <small>Your documents stay on this machine.</small>
   </form></main>;
 }

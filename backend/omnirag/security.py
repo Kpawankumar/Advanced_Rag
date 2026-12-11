@@ -8,16 +8,15 @@ class BodyLimitExceeded(Exception):
 class LocalRequestGuard:
     """Local development boundary; this is not an authentication system."""
 
-    def __init__(self, app, max_bytes: int, origins=None):
+    def __init__(self, app, max_bytes: int):
         self.app, self.max_bytes = app, max_bytes
-        self.origins = origins
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         headers = dict(scope.get("headers", []))
         origin = headers.get(b"origin", b"").decode()
-        allowed = self.origins or {
+        allowed = {
             "http://127.0.0.1:5173",
             "http://localhost:5173",
             "http://127.0.0.1:8000",
