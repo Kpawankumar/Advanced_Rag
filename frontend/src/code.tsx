@@ -197,6 +197,57 @@ function inlineText(text: string, keyBase: string) {
 /** Renders an assistant answer: fenced code blocks plus lightweight text. */
 type Segment = { type: "code"; language: string; code: string } | { type: "text"; text: string };
 
+function tableCells(line: string) {
+  return line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/).map(
+    (cell) => cell.trim().replace(/\\\|/g, "|"),
+  );
+}
+
+function AnswerText({ text }: { text: string }) {
+  const lines = text.split("\n");
+  const blocks = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const divider = tableCells(lines[i + 1] ?? "");
+    const headers = tableCells(line);
+    if (headers.length > 1 && divider.length === headers.length &&
+        divider.every((cell) => /^:?-{3,}:?$/.test(cell))) {
+      const start = i;
+      const rows = [];
+      i += 2;
+      while (i < lines.length && lines[i].includes("|")) {
+        const cells = tableCells(lines[i]);
+        if (cells.length !== headers.length) break;
+        rows.push(cells);
+        i++;
+      }
+      i--;
+      blocks.push(
+        <div className="answer-table" role="region" aria-label="Answer table" tabIndex={0} key={start}>
+          <table>
+            <thead><tr>{headers.map((cell, col) => (
+              <th key={col} scope="col">{inlineText(cell, `h${col}`)}</th>
+            ))}</tr></thead>
+            <tbody>{rows.map((row, index) => <tr key={index}>{row.map((cell, col) => (
+              <td key={col}>{inlineText(cell, `c${col}`)}</td>
+            ))}</tr>)}</tbody>
+          </table>
+        </div>,
+      );
+    } else {
+      const bullet = BULLET.test(line);
+      const heading = LEADING_HEADING.test(line);
+      blocks.push(
+        <p className={bullet ? "answer-bullet" : heading ? "answer-heading" : undefined} key={i}>
+          {inlineText(line.replace(BULLET, "").replace(LEADING_HEADING, ""), String(i))}
+        </p>,
+      );
+    }
+  }
+  return <div>{blocks}</div>;
+}
+
 export function AnswerBody({ answer }: { answer: string }) {
   const segments = useMemo<Segment[]>(() => {
     const result: Segment[] = [];
@@ -231,30 +282,7 @@ export function AnswerBody({ answer }: { answer: string }) {
         if (segment.type === "code") {
           return <CodeBlock code={segment.code} language={segment.language} key={i} />;
         }
-        const lines = segment.text.split("\n");
-        return (
-          <div key={i}>
-            {lines.map((line, j) => {
-              const trimmed = line.trim();
-              if (!trimmed) return null;
-              if (BULLET.test(trimmed)) {
-                return (
-                  <p className="answer-bullet" key={`${i}:${j}`}>
-                    {inlineText(trimmed.replace(BULLET, ""), `${i}:${j}`)}
-                  </p>
-                );
-              }
-              const heading = LEADING_HEADING.test(trimmed)
-                ? trimmed.replace(LEADING_HEADING, "")
-                : "";
-              return (
-                <p className={heading ? "answer-heading" : undefined} key={`${i}:${j}`}>
-                  {inlineText(heading || trimmed, `${i}:${j}`)}
-                </p>
-              );
-            })}
-          </div>
-        );
+        return <AnswerText text={segment.text} key={i} />;
       })}
     </div>
   );

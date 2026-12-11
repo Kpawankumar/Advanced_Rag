@@ -22,7 +22,7 @@ This phase deliberately establishes a working lexical baseline before Phase 2 ad
 | `backend/omnirag/generation.py` | Real Ollama HTTP adapter, structured output schema, citation provenance checks |
 | `backend/omnirag/security.py` | Local browser-origin checks and bounded request consumption |
 | `backend/omnirag/main.py` | API routes, upload storage, readiness, query execution, history |
-| `backend/tests/` | API, recovery, source mapping, retrieval scope, parser and model-boundary tests |
+| `tests/` | API, recovery, source mapping, retrieval scope, parser and model-boundary tests |
 | `frontend/src/App.tsx` | Upload/status, questions, history, evidence and original-PDF viewer |
 | `frontend/src/api.ts` | Typed API client and error translation |
 | `frontend/src/styles.css` | Responsive workspace styling with Tailwind integration |

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from omnirag.generation import AnswerDraft, CitationDraft, ClaimDraft, GenerationError
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
     "evaluate_selection", ROOT / "scripts/evaluate_selection.py"
 )

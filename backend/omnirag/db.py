@@ -101,6 +101,31 @@ MIGRATION_5_ALTERS = [
     "ALTER TABLE documents ADD COLUMN source_url TEXT",
 ]
 
+MIGRATION_6 = """
+CREATE TABLE conversations (
+    id TEXT PRIMARY KEY,
+    mode TEXT NOT NULL CHECK(mode IN ('knowledge','coding','chat')),
+    title TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+INSERT INTO conversations SELECT id,'knowledge',question,created_at FROM query_runs;
+INSERT INTO conversations SELECT id,kind,question,created_at FROM assistant_runs;
+ALTER TABLE query_runs ADD COLUMN conversation_id TEXT
+    REFERENCES conversations(id) ON DELETE CASCADE;
+ALTER TABLE assistant_runs ADD COLUMN conversation_id TEXT
+    REFERENCES conversations(id) ON DELETE CASCADE;
+UPDATE query_runs SET conversation_id=id;
+UPDATE assistant_runs SET conversation_id=id;
+CREATE INDEX idx_query_conversation ON query_runs(conversation_id, created_at);
+CREATE INDEX idx_assistant_conversation ON assistant_runs(conversation_id, created_at);
+CREATE INDEX idx_conversations_updated ON conversations(updated_at);
+CREATE INDEX idx_query_runs_created ON query_runs(created_at);
+CREATE VIEW history_runs AS
+    SELECT id, conversation_id, created_at, response FROM query_runs
+    UNION ALL
+    SELECT id, conversation_id, created_at, response FROM assistant_runs;
+"""
+
 
 @contextmanager
 def connection(path: Path):
@@ -123,7 +148,7 @@ def initialize(path: Path) -> None:
         con.execute("PRAGMA journal_mode=WAL")
         con.execute("BEGIN IMMEDIATE")
         version = con.execute("PRAGMA user_version").fetchone()[0]
-        if version > 5:
+        if version > 6:
             raise RuntimeError("Database schema is newer than this application.")
         if version == 0:
             for statement in SCHEMA.split(";"):
@@ -155,7 +180,12 @@ def initialize(path: Path) -> None:
                 except sqlite3.OperationalError as exc:
                     if "duplicate column" not in str(exc).lower():
                         raise
-        con.execute("PRAGMA user_version=5")
+            version = 5
+        if version == 5:
+            for statement in MIGRATION_6.split(";"):
+                if statement.strip():
+                    con.execute(statement)
+        con.execute("PRAGMA user_version=6")
 
 
 def public_document(row: sqlite3.Row) -> dict:
@@ -186,7 +216,10 @@ def get_document(path: Path, document_id: str):
 def document_chunks(path: Path, document_id: str) -> list[dict]:
     with connection(path) as con:
         rows = con.execute(
-            "SELECT page, ordinal, text FROM chunks WHERE document_id=? ORDER BY page, ordinal",
+            """SELECT c.page, c.ordinal, c.text, COALESCE(p.method,'native') extraction_method
+            FROM chunks c LEFT JOIN page_extractions p
+            ON p.document_id=c.document_id AND p.page=c.page
+            WHERE c.document_id=? ORDER BY c.page, c.ordinal""",
             (document_id,),
         ).fetchall()
     return [dict(row) for row in rows]
@@ -389,19 +422,65 @@ def delete_document_everywhere(path: Path, document_id: str) -> dict:
         return dict(row)
 
 
-def save_assistant_run(
-    path: Path, run_id: str, kind: str, task: str, question: str, response: dict
-) -> None:
+def save_run(path: Path, mode: str, response: dict, conversation_id: str | None) -> bool:
+    run_id = response["id"]
+    question = response["question"]
+    now = time.time()
     with connection(path) as con:
-        con.execute(
-            "INSERT INTO assistant_runs VALUES(?,?,?,?,?,?)",
-            (run_id, time.time(), kind, task, question, json.dumps(response)),
-        )
+        if conversation_id is None:
+            conversation_id = run_id
+            con.execute(
+                "INSERT INTO conversations VALUES(?,?,?,?)", (conversation_id, mode, question, now)
+            )
+        elif not con.execute(
+            "UPDATE conversations SET updated_at=? WHERE id=? AND mode=?",
+            (now, conversation_id, mode),
+        ).rowcount:
+            return False
+        response["conversation_id"] = conversation_id
+        encoded = json.dumps(response)
+        if mode == "knowledge":
+            con.execute(
+                "INSERT INTO query_runs(id,created_at,question,response,conversation_id)"
+                " VALUES(?,?,?,?,?)",
+                (run_id, now, question, encoded, conversation_id),
+            )
+        else:
+            con.execute(
+                "INSERT INTO assistant_runs("
+                "id,created_at,kind,task,question,response,conversation_id)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (run_id, now, mode, response["task"], question, encoded, conversation_id),
+            )
+    return True
 
 
-def assistant_history(path: Path, limit: int = 20) -> list[dict]:
+def read_history(path: Path, conversation_id: str | None = None) -> list[dict]:
     with connection(path) as con:
-        rows = con.execute(
-            "SELECT response FROM assistant_runs ORDER BY created_at DESC LIMIT ?", (limit,)
-        ).fetchall()
-        return [json.loads(row[0]) for row in rows]
+        if conversation_id is None:
+            rows = con.execute(
+                "SELECT * FROM history_runs ORDER BY created_at DESC, id DESC LIMIT 20"
+            )
+        else:
+            rows = con.execute(
+                "SELECT * FROM history_runs WHERE conversation_id=? ORDER BY created_at, id",
+                (conversation_id,),
+            )
+        return [
+            {**json.loads(row["response"]), "conversation_id": row["conversation_id"]}
+            for row in rows
+        ]
+
+
+def list_conversations(path: Path) -> list[dict]:
+    with connection(path) as con:
+        return [
+            dict(row) for row in con.execute(
+                "SELECT id, mode, title FROM conversations ORDER BY updated_at DESC, id DESC"
+            )
+        ]
+
+
+def delete_conversation(path: Path, conversation_id: str) -> None:
+    with connection(path) as con:
+        con.execute("DELETE FROM conversations WHERE id=?", (conversation_id,))

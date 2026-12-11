@@ -9,6 +9,7 @@ from omnirag.generation import (
     GroundedAnswerDraft,
     GroundedCitationDraft,
     GroundedClaimDraft,
+    OllamaGateway,
     validate_grounded,
 )
 from omnirag.intents import classify_intent
@@ -32,6 +33,41 @@ EVIDENCE = [
         "text": "Orion Supplies has a standard delivery window of 14 calendar days.",
     }
 ]
+
+
+@pytest.mark.parametrize(
+    ("question", "intent", "text"),
+    [
+        ("what is in rag synopsis", "overview", "The RAG synopsis covers 14 retrieval methods."),
+        (
+            "what is in the blog section in short?", "section_summary",
+            "The blog section in short covers 14 travel and fitness examples.",
+        ),
+    ],
+)
+def test_brief_grounded_answers_resolve_exact_excerpts(settings, question, intent, text):
+    evidence = [{**EVIDENCE[0], "text": text}]
+
+    class ExcerptGateway(OllamaGateway):
+        def generate_json(self, system, request, schema, num_predict, deadline):
+            source = request["excerpts"]["S1"]
+            assert source == text
+            return {
+                "answerable": True,
+                "claims": [
+                    {"text": source, "sources": ["S1"]},
+                    {"text": source.replace("14", "15"), "sources": ["S1"]},
+                    {"text": "An unsupported statement.", "sources": ["made-up"]},
+                ],
+            }, {}
+
+    assert classify_intent(question)["kind"] == intent
+    draft, usage = ExcerptGateway(settings).generate_grounded(question, evidence, intent=intent)
+    assert usage["selection_policy"] == "overview_excerpt_ids"
+    claims, verification = validate_grounded(draft, evidence, question)
+    assert verification["claims_dropped"] == 1
+    assert len(claims) == 1
+    assert claims[0]["citations"][0]["quote"] == text
 
 
 def upload_ready(client, settings, pages, name="sample.pdf"):

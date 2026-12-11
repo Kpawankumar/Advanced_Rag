@@ -15,25 +15,34 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
 from omnirag.config import Settings
 
-TABLES = ("documents", "chunks", "query_runs", "page_extractions", "document_summaries")
+TABLES = (
+    "documents", "chunks", "query_runs", "assistant_runs", "page_extractions", "document_summaries",
+)
+RUN_CONTENT = {
+    "query_runs": "id, created_at, question, response",
+    "assistant_runs": "id, created_at, kind, task, question, response",
+}
 
 
 def table_digest(con: sqlite3.Connection, table: str) -> dict:
     count = con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
     digest = hashlib.sha256()
-    for row in con.execute(f"SELECT * FROM {table}"):
+    columns = RUN_CONTENT.get(table, "*")
+    for row in con.execute(f"SELECT {columns} FROM {table} ORDER BY rowid"):
         digest.update(repr(tuple(row)).encode())
     return {"rows": count, "sha256": digest.hexdigest()}
 
 
 def snapshot(data_dir: Path) -> dict:
     database = data_dir / "omnirag.sqlite3"
-    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as con:
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+        schema_version = con.execute("PRAGMA user_version").fetchone()[0]
         existing = {
             row[0]
             for row in con.execute(
@@ -48,9 +57,7 @@ def snapshot(data_dir: Path) -> dict:
         uploads[pdf.stem] = hashlib.sha256(pdf.read_bytes()).hexdigest()
     return {
         "captured_at": datetime.now(UTC).isoformat(),
-        "schema_version": sqlite3.connect(database).execute(
-            "PRAGMA user_version"
-        ).fetchone()[0],
+        "schema_version": schema_version,
         "tables": tables,
         "uploads": uploads,
     }

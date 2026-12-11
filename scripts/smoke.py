@@ -17,6 +17,7 @@ def main():
     with httpx.Client(base_url=args.base_url, timeout=180, trust_env=False) as client:
         response = client.get("/api/v1/health")
         response.raise_for_status()
+        wait_for_vectors = args.with_model and response.json()["retrieval"] != "bm25"
         with sample.open("rb") as pdf:
             response = client.post(
                 "/api/v1/documents", files={"file": (sample.name, pdf, "application/pdf")}
@@ -31,10 +32,15 @@ def main():
             if document["status"] == "failed":
                 raise SystemExit(f"Ingestion failed: {document['error_code']}")
             if document["status"] == "ready":
-                break
+                if not wait_for_vectors or document["vector_status"] == "ready":
+                    break
+                if document["vector_status"] == "failed":
+                    raise SystemExit(f"Semantic indexing failed: {document['vector_error']}")
             time.sleep(1)
         else:
-            raise SystemExit("Worker did not finish. Start uv run python -m omnirag.worker.")
+            if document["status"] == "ready":
+                raise SystemExit("Semantic indexing did not finish. Check API readiness.")
+            raise SystemExit("Worker did not finish. Start it with python -m omnirag.worker.")
         assert document["page_count"] == 2
         response = client.get(f"/api/v1/documents/{document_id}/file")
         response.raise_for_status()

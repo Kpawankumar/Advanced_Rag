@@ -33,6 +33,7 @@ def free_port() -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--label", default="")
+    parser.add_argument("--channel", default="chromium", choices=("chromium", "chrome", "msedge"))
     parser.add_argument(
         "--no-model",
         action="store_true",
@@ -54,6 +55,8 @@ def main() -> None:
         env = {
             **os.environ,
             "ADVANCED_RAG_DATA_DIR": data,
+            "ADVANCED_RAG_AUTH_ENABLED": "false",
+            "ADVANCED_RAG_SERVE_FRONTEND": "false",
             "ADVANCED_RAG_RETRIEVAL_ENABLED": "true",
             "ADVANCED_RAG_DEFAULT_RETRIEVAL_MODE": "hybrid_rerank",
             "HF_HUB_OFFLINE": "1",
@@ -93,7 +96,7 @@ def main() -> None:
                     "timeout": 150_000,
                     "workers": 1,
                     "use": {
-                        "channel": "chromium",
+                        "channel": args.channel,
                         "baseURL": f"http://127.0.0.1:{ui_port}",
                         "viewport": {"width": 1440, "height": 1000},
                         "screenshot": "only-on-failure",

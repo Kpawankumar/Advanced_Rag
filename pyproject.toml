@@ -27,7 +27,7 @@ build-backend = "hatchling.build"
 packages = ["backend/omnirag"]
 
 [tool.pytest.ini_options]
-testpaths = ["backend/tests"]
+testpaths = ["tests"]
 pythonpath = ["backend"]
 
 [tool.ruff]

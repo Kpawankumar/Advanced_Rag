@@ -472,7 +472,9 @@ def test_migration_5_creates_assistant_runs_and_source_url(tmp_path):
         con.execute("PRAGMA user_version=4")
     initialize(path)
     with sqlite3.connect(path) as con:
-        assert con.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert con.execute("PRAGMA user_version").fetchone()[0] == 6
         columns = {row[1] for row in con.execute("PRAGMA table_info(documents)")}
         assert "source_url" in columns
-        con.execute("INSERT INTO assistant_runs VALUES('r',1,'coding','generate','q','{}')")
+        assert "conversation_id" in {
+            row[1] for row in con.execute("PRAGMA table_info(assistant_runs)")
+        }

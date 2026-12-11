@@ -31,6 +31,7 @@ def login(client, password=PASSWORD):
     [
         "/api/v1/documents",
         "/api/v1/history",
+        "/api/v1/conversations",
         "/api/v1/readiness",
         "/api/v1/documents/00000000-0000-0000-0000-000000000001/file",
         "/docs",
@@ -58,6 +59,9 @@ def test_login_csrf_logout_and_cache(settings, owner):
             assert token not in str([tuple(r) for r in db.execute("SELECT * FROM sessions")])
         assert client.get("/api/v1/documents").status_code == 200
         assert client.get("/api/v1/history").headers["cache-control"] == "no-store"
+        conversation = "/api/v1/conversations/00000000-0000-0000-0000-000000000001"
+        assert client.delete(conversation).status_code == 403
+        assert client.delete(conversation, headers={"X-CSRF-Token": csrf}).status_code == 204
         assert client.post("/api/v1/auth/logout").status_code == 403
         assert (
             client.post("/api/v1/auth/logout", headers={"X-CSRF-Token": "wrong"}).status_code == 403

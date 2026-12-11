@@ -29,23 +29,27 @@ from omnirag.coding import (
 from omnirag.config import Settings
 from omnirag.db import (
     connection,
+    delete_conversation,
     delete_document_everywhere,
     document_chunks,
     get_document,
     get_summary,
     initialize,
     insert_ready_document,
+    list_conversations,
     public_document,
-    save_assistant_run,
+    read_history,
+    save_run,
     save_summary,
     summary_states,
 )
 from omnirag.generation import (
-    COST_WORDS,
     GenerationError,
     OllamaGateway,
     _question_asks_cost,
     is_personal_record_question,
+    mentions_price,
+    record_codes,
     validate_citations,
     validate_grounded,
     verify_individual_record,
@@ -79,6 +83,7 @@ class CodingTurn(BaseModel):
 
 class ChatInput(BaseModel):
     question: str = Field(min_length=3, max_length=4000)
+    conversation_id: UUID | None = None
     conversation: list[CodingTurn] = Field(default_factory=list, max_length=2)
 
 
@@ -96,6 +101,7 @@ class UrlInput(BaseModel):
 
 class QueryInput(BaseModel):
     question: str = Field(min_length=3, max_length=1200)
+    conversation_id: UUID | None = None
     document_ids: list[UUID] = Field(default_factory=list, max_length=30)
     retrieval_mode: Literal["bm25", "dense", "hybrid", "hybrid_rerank"] | None = None
     conversation: list[ConversationTurn] = Field(default_factory=list, max_length=2)
@@ -435,6 +441,18 @@ def create_app(
             headers={"X-Content-Type-Options": "nosniff"},
         )
 
+    @app.get("/api/v1/documents/{document_id}/pages/{page}/text")
+    def document_page_text(document_id: UUID, page: int):
+        with connection(settings.database) as con:
+            passages = con.execute(
+                """SELECT c.text FROM chunks c JOIN documents d ON d.id=c.document_id
+                WHERE c.document_id=? AND c.page=? AND d.status='ready' ORDER BY c.ordinal""",
+                (str(document_id), page),
+            ).fetchall()
+        if not passages:
+            fail(404, "PAGE_NOT_FOUND", "No indexed text is available for that page.")
+        return {"passages": [row["text"] for row in passages]}
+
     def check_scope(document_ids: list[str]) -> None:
         for document_id in document_ids:
             doc = get_document(settings.database, document_id)
@@ -488,9 +506,12 @@ def create_app(
         """Reading-order evidence for whole-document questions; no similarity ranking."""
         check_scope(scope)
         rows, used_pages = [], set()
-        total_chunks = 0
+        total_chunks = pages_total = 0
         for document_id in scope:
             doc = get_document(settings.database, document_id)
+            if doc is None:
+                fail(404, "DOCUMENT_NOT_FOUND", "A selected document does not exist.")
+            pages_total += doc["page_count"] or 0
             chunks = document_chunks(settings.database, document_id)
             total_chunks += len(chunks)
             sample, _ = coverage_sample(chunks)
@@ -503,20 +524,11 @@ def create_app(
                         "page": chunk["page"],
                         "ordinal": chunk["ordinal"],
                         "text": chunk["text"],
-                        "extraction_method": "native",
+                        "extraction_method": chunk["extraction_method"],
                         "selection": "coverage",
                     }
                 )
-                used_pages.add(chunk["page"])
-        pages_total = 0
-        with connection(settings.database) as con:
-            for document_id in scope:
-                pages_total += (
-                    con.execute(
-                        "SELECT page_count FROM documents WHERE id=?", (document_id,)
-                    ).fetchone()["page_count"]
-                    or 0
-                )
+                used_pages.add((document_id, chunk["page"]))
         coverage = {
             "complete": len(used_pages) >= pages_total and total_chunks > 0,
             "pages_used": len(used_pages),
@@ -609,14 +621,13 @@ def create_app(
             result["reason"] = f"Partial coverage. {note}"
         return result
 
-    def persist(result):
-        with connection(settings.database) as con:
-            con.execute(
-                "INSERT INTO query_runs VALUES(?,?,?,?)",
-                (result["id"], time.time(), result["question"], json.dumps(result)),
-            )
+    def persist(result, conversation_id: UUID | None = None, mode: str = "knowledge"):
+        if not save_run(
+            settings.database, mode, result, str(conversation_id) if conversation_id else None
+        ):
+            fail(404, "CONVERSATION_NOT_FOUND", "This conversation is no longer available.")
 
-    def summarize_document(document_id, kind, started, question):
+    def summarize_document(document_id, kind, started, question, conversation_id=None):
         doc = get_document(settings.database, document_id)
         if doc is None:
             fail(404, "DOCUMENT_NOT_FOUND", "Document not found.")
@@ -648,7 +659,7 @@ def create_app(
                 document_id, doc["name"], content, coverage, None, started, question
             )
             result["summary"]["kind"] = kind
-            persist(result)
+            persist(result, conversation_id)
             return result
         except GenerationError as exc:
             save_summary(
@@ -741,6 +752,7 @@ def create_app(
             scope = [str(item) for item in dict.fromkeys(body.document_ids)]
             check_scope(scope)
             passages = retrieve(settings.database, question, scope, settings.top_k)
+        generation_started = time.perf_counter()
         if not generation_slot.acquire(blocking=False):
             fail(429, "MODEL_BUSY", "Another answer is running. Please try again shortly.")
         try:
@@ -772,24 +784,24 @@ def create_app(
             "answer": result["answer"],
             "language": result["language"],
             "grounded": result["grounded"],
+            "document_ids": scope,
             "sources": coding_sources(passages) if result["grounded"] else [],
             "model": model,
             "verification": "assistant_generated",
             "retrieval_mode": "bm25" if result["grounded"] else None,
             "retrieval_collection": None,
             "timings": {
-                "retrieval_ms": 0,
-                "generation_ms": round((time.perf_counter() - started) * 1000, 2),
+                "retrieval_ms": round((generation_started - started) * 1000, 2) if scope else 0,
+                "generation_ms": round((time.perf_counter() - generation_started) * 1000, 2),
                 "total_ms": round((time.perf_counter() - started) * 1000, 2),
             },
         }
-        save_assistant_run(settings.database, run_id, kind, result["task"], question, response)
+        persist(response, body.conversation_id, kind)
         return response
 
     @app.post("/api/v1/coding/assist")
     def coding_assist(body: CodingInput):
-        task = body.task if body.task != "auto" else "auto"
-        return run_assistant("coding", body, task)
+        return run_assistant("coding", body, body.task)
 
     @app.post("/api/v1/assistant/chat")
     def assistant_chat(body: ChatInput):
@@ -888,7 +900,7 @@ def create_app(
                     "usage": {"intent": intent["kind"]},
                     "scope": {"document_ids": [], "source": "none"},
                 }
-                persist(result)
+                persist(result, body.conversation_id)
                 return result
 
         # Explicit summaries use the cached or freshly generated document overview.
@@ -905,10 +917,12 @@ def create_app(
                     started,
                     body.question,
                 )
-                persist(result)
+                persist(result, body.conversation_id)
                 return result
             try:
-                return summarize_document(scope[0], "overview", started, body.question)
+                return summarize_document(
+                    scope[0], "overview", started, body.question, body.conversation_id
+                )
             except GenerationError as exc:
                 fail(exc.status_code, exc.code, exc.message)
 
@@ -938,7 +952,7 @@ def create_app(
                 "scope": {"document_ids": scope, "source": scope_source},
                 "intent": intent["kind"],
             }
-            persist(result)
+            persist(result, body.conversation_id)
             return result
         limit = min(settings.top_k * 2, 8) if intent["kind"] == "list" else None
         coverage = None
@@ -965,7 +979,23 @@ def create_app(
         claims, usage, status = [], {}, "no_relevant_passage"
         reason, suggestion, missing_information = "", "", ""
         generation_ms = 0.0
-        if evidence:
+        requested_records = record_codes(body.question)
+        if (
+            evidence and grounded and requested_records
+            and is_personal_record_question(body.question, requested_records)
+            and not any(requested_records & record_codes(row["text"]) for row in evidence)
+        ):
+            status = "unsupported_question"
+            reason = "The retrieved passages do not contain that record identifier."
+            usage = {"model_called": False, "asked_record_absent": True}
+        elif (
+            evidence and grounded and _question_asks_cost(body.question)
+            and not any(mentions_price(passage["text"]) for passage in evidence)
+        ):
+            status = "unsupported_question"
+            reason = "The retrieved passages contain no pricing information for this question."
+            usage = {"model_called": False, "pricing_evidence_absent": True}
+        elif evidence:
             if not generation_slot.acquire(blocking=False):
                 fail(429, "MODEL_BUSY", "Another answer is running. Please try again shortly.")
             generation_started = time.perf_counter()
@@ -987,9 +1017,10 @@ def create_app(
                         ):
                             # One bounded regeneration when the first response failed
                             # source validation; repeated failures still withhold.
-                            usage["validation_retry"] = True
                             continue
                         raise
+                if validation_attempt:
+                    usage["validation_retry"] = True
                 if usage.get("attribute_absent"):
                     status = "unsupported_question"
                     claims = []
@@ -1048,8 +1079,7 @@ def create_app(
                             "document is selected."
                         )
                     elif grounded and _question_asks_cost(body.question) and not any(
-                        word in " ".join(claim["text"] for claim in claims).casefold()
-                        for word in COST_WORDS
+                        mentions_price(claim["text"]) for claim in claims
                     ):
                         # The requested attribute is a cost, but no kept claim states
                         # one: a duration or policy answer would substitute attributes.
@@ -1078,7 +1108,7 @@ def create_app(
                                 "withheld because the cited text did not support them."
                             )
                 elif draft.answerable:
-                    status = "unsupported_question"
+                    status = "generation_failed" if grounded else "unsupported_question"
                     reason = (
                         "The model's statements were not sufficiently supported by the "
                         "cited passages, so the answer was withheld."
@@ -1114,16 +1144,15 @@ def create_app(
                     )
             except GenerationError as exc:
                 if exc.code in {"INVALID_CITATION", "MODEL_INVALID_OUTPUT"}:
-                    status = "unsupported_question"
+                    status = "generation_failed" if grounded else "unsupported_question"
                     reason = (
                         "The model's answer failed source validation and was withheld."
                     )
                     suggestion = "Try rephrasing the question or asking again."
                 elif exc.code == "MODEL_TRUNCATED":
-                    status = "unsupported_question"
+                    status = "generation_failed"
                     reason = (
-                        "The model's answer ran over its output limit twice and was "
-                        "withheld; nothing unverified was shown."
+                        "The model exceeded its output limit before finishing a verified answer."
                     )
                     suggestion = "Try a narrower question, or ask again."
                 else:
@@ -1190,24 +1219,28 @@ def create_app(
             result["suggestion"] = suggestion
         if coverage:
             result["coverage"] = coverage
-        persist(result)
+        persist(result, body.conversation_id)
         return result
 
     @app.get("/api/v1/history")
     def history():
-        runs = []
-        with connection(settings.database) as con:
-            rows = con.execute(
-                "SELECT created_at, response FROM query_runs ORDER BY created_at DESC LIMIT 20"
-            ).fetchall()
-            for row in rows:
-                runs.append((row["created_at"], json.loads(row["response"])))
-            for row in con.execute(
-                "SELECT created_at, response FROM assistant_runs ORDER BY created_at DESC LIMIT 20"
-            ).fetchall():
-                runs.append((row["created_at"], json.loads(row["response"])))
-        runs.sort(key=lambda item: -item[0])
-        return [response for _created_at, response in runs[:20]]
+        return read_history(settings.database)
+
+    @app.get("/api/v1/conversations")
+    def conversations():
+        return list_conversations(settings.database)
+
+    @app.get("/api/v1/conversations/{conversation_id}")
+    def conversation(conversation_id: UUID):
+        runs = read_history(settings.database, str(conversation_id))
+        if not runs:
+            fail(404, "CONVERSATION_NOT_FOUND", "This conversation is no longer available.")
+        return runs
+
+    @app.delete("/api/v1/conversations/{conversation_id}", status_code=204)
+    def remove_conversation(conversation_id: UUID):
+        delete_conversation(settings.database, str(conversation_id))
+        return Response(status_code=204)
 
     if settings.serve_frontend:
         app.mount("/", StaticFiles(directory=settings.frontend_dist, html=True), name="frontend")

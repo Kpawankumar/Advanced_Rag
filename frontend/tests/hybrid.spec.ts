@@ -50,7 +50,7 @@ test("fresh PDF reaches hybrid indexing and produces a real cited answer", async
   request,
 }) => {
   test.skip(
-    process.env.OMNIRAG_E2E_MODEL !== "1",
+    process.env.ADVANCED_RAG_E2E_MODEL !== "1",
     "Requires actual local Ollama.",
   );
   test.setTimeout(420_000);
@@ -77,7 +77,7 @@ test("fresh PDF reaches hybrid indexing and produces a real cited answer", async
   await page.getByLabel("Document scope").selectOption(doc.id);
   await page.getByLabel("Search method").selectOption("hybrid_rerank");
   await page
-    .getByLabel("Ask your workspace")
+    .getByLabel("Ask your documents")
     .fill("What is the standard delivery window for Orion Supplies?");
   const answerResponse = page.waitForResponse(
     (r) =>
@@ -108,7 +108,7 @@ test("fresh PDF reaches hybrid indexing and produces a real cited answer", async
   });
   await page.getByRole("button", { name: "Close source" }).click();
   await page.reload();
-  await page.getByRole("button", { name: /Query history/ }).click();
+  await page.getByRole("button", { name: /Chat history/ }).click();
   await page
     .getByRole("button", {
       name: /What is the standard delivery window for Orion Supplies/,
@@ -124,7 +124,7 @@ test("policy paraphrase is answered while personal shipment status abstains", as
   request,
 }) => {
   test.skip(
-    process.env.OMNIRAG_E2E_MODEL !== "1",
+    process.env.ADVANCED_RAG_E2E_MODEL !== "1",
     "Requires actual local Ollama.",
   );
   test.setTimeout(240_000);
@@ -138,7 +138,7 @@ test("policy paraphrase is answered while personal shipment status abstains", as
   await page.getByLabel("Document scope").selectOption(doc.id);
   await page.getByLabel("Search method").selectOption("hybrid_rerank");
   const question = "How long until my purchased goods arrive?";
-  await page.getByLabel("Ask your workspace").fill(question);
+  await page.getByLabel("Ask your documents").fill(question);
   const pending = page.waitForResponse(
     (r) =>
       r.url().endsWith("/api/v1/queries") && r.request().method() === "POST",
@@ -176,7 +176,7 @@ test("policy paraphrase is answered while personal shipment status abstains", as
     fullPage: true,
   });
   await page.reload();
-  await page.getByRole("button", { name: /Query history/ }).click();
+  await page.getByRole("button", { name: /Chat history/ }).click();
   await page
     .getByRole("button", { name: /How long until my purchased goods arrive/ })
     .first()

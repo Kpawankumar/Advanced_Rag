@@ -42,14 +42,23 @@ export type SummaryContent = {
   key_points_dropped?: number;
   kind?: string;
 };
+type Coverage = {
+  complete?: boolean;
+  pages_used?: number;
+  pages_total?: number;
+  sections_processed?: number;
+  sections_total?: number;
+};
 export type QueryResult = {
   id: string;
+  conversation_id?: string;
   question: string;
   status:
     | "answered"
     | "no_relevant_passage"
     | "unsupported_question"
     | "clarification_needed"
+    | "generation_failed"
     | "insufficient_evidence";
   reason: string;
   missing_information?: string;
@@ -58,7 +67,7 @@ export type QueryResult = {
   evidence: Evidence[];
   candidates?: { id: string; name: string }[];
   summary?: SummaryContent;
-  coverage?: { complete?: boolean; pages_used?: number; pages_total?: number };
+  coverage?: Coverage;
   timings: { retrieval_ms: number; generation_ms: number; total_ms: number };
   model: string | null;
   retrieval_mode: string;
@@ -72,16 +81,18 @@ export type SummaryResponse = {
   kind: "overview" | "detailed";
   status: "ready" | "failed";
   content: SummaryContent | null;
-  coverage: Record<string, number | boolean> | null;
+  coverage: Coverage | null;
   model: string | null;
   error: string | null;
   created_at?: number;
 };
 export type AssistantRun = {
   id: string;
+  conversation_id?: string;
   kind: "coding" | "chat";
   task: string;
   question: string;
+  document_ids?: string[];
   status: "answered";
   answer: string;
   language: string;
@@ -91,6 +102,12 @@ export type AssistantRun = {
   verification: string;
   retrieval_mode: string | null;
   timings: { retrieval_ms: number; generation_ms: number; total_ms: number };
+};
+export type Run = QueryResult | AssistantRun;
+export type Conversation = {
+  id: string;
+  mode: "knowledge" | "coding" | "chat";
+  title: string;
 };
 export type Readiness = {
   worker_active: boolean;

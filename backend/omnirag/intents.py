@@ -8,6 +8,8 @@ sampling) and whether a clarification is preferable to guessing a document.
 import re
 
 OVERVIEW_PATTERNS = (
+    r"^what(?:'s| is) (?:in|inside) (?:the )?(?:[\w-]+ ){0,5}"
+    r"(?:synopsis|report|article|paper)\s*\??$",
     r"what(?:'s| is| are) (?:in|inside) (?:this|that|the) (?:pdf|document|file|doc)\b",
     r"what(?:'s| is) (?:this|that|the) (?:pdf|document|file|doc) about",
     r"what does (?:this|that|the) (?:pdf|document|file|doc) (?:say|contain|cover|describe|include)",
@@ -49,6 +51,10 @@ def is_action_request(question: str) -> bool:
 def classify_intent(question: str) -> dict:
     text = question.casefold()
     demonstrative = bool(DEMONSTRATIVE_PATTERN.search(text))
+    if re.search(r"\b(?:section|chapter|paragraph|appendix)\b", text) and (
+        SUMMARIZE_PATTERN.search(text) or re.search(r"\b(?:in short|briefly)\b", text)
+    ):
+        return {"kind": "section_summary", "demonstrative": demonstrative}
     if SUMMARIZE_PATTERN.search(text):
         return {"kind": "summarize", "demonstrative": demonstrative}
     if KEY_POINTS_PATTERN.search(text):

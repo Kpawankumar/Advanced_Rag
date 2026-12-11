@@ -17,8 +17,10 @@ import {
   LoaderCircle,
   MessageCircleQuestion,
   MessagesSquare,
+  PanelRightOpen,
   PanelRightClose,
   Paperclip,
+  Plus,
   Search,
   Sparkles,
   Trash2,
@@ -29,22 +31,15 @@ import { fileUrl, pagePreviewUrl, request } from "./api";
 import type {
   AssistantRun,
   Citation,
+  Conversation,
   Document,
   QueryResult,
   Readiness,
+  Run,
   SummaryResponse,
 } from "./api";
 import { AnswerBody } from "./code";
 
-const examples = [
-  "What is the supplier’s delivery window?",
-  "What does the policy say about acceptance review?",
-];
-const codingExamples = [
-  "Write a Python function that checks whether a number is prime.",
-  "Explain this React hook and its execution flow.",
-  "Why does my API return 500? Here is the traceback.",
-];
 const retrievalNames: Record<string, string> = {
   bm25: "Keyword search",
   dense: "Semantic search",
@@ -58,6 +53,7 @@ const statusLabels: Record<string, string> = {
   answered: "Answer",
   no_relevant_passage: "No relevant passage",
   unsupported_question: "Not in the document",
+  generation_failed: "Answer unavailable",
   clarification_needed: "Which document?",
   insufficient_evidence: "Insufficient evidence",
 };
@@ -74,11 +70,17 @@ const codingTaskNames: Record<string, string> = {
 type Mode = "knowledge" | "coding" | "general";
 type ThreadTurn = { question: string; answer: string; documentIds: string[] };
 type AssistantTurn = { question: string; answer: string };
+type SummaryPanel = Pick<SummaryResponse, "content" | "coverage">;
 
 export default function App({ authenticated = false }: { authenticated?: boolean }) {
   const [documents, setDocuments] = useState<Document[]>([]);
   const [readiness, setReadiness] = useState<Readiness | null>(null);
-  const [history, setHistory] = useState<(QueryResult | AssistantRun)[]>([]);
+  const [history, setHistory] = useState<Conversation[]>([]);
+  const [earlierRuns, setEarlierRuns] = useState<Run[]>([]);
+  const [documentsOpen, setDocumentsOpen] = useState(false);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const historyRevision = useRef(0);
+  const deletedConversations = useRef(new Set<string>());
   const [question, setQuestion] = useState("");
   const [scope, setScopeState] = useState("");
   const scopeState = useRef({ id: "", revision: 0 });
@@ -94,6 +96,9 @@ export default function App({ authenticated = false }: { authenticated?: boolean
   const [pageUrl, setPageUrl] = useState("");
   const [addingUrl, setAddingUrl] = useState(false);
   const [source, setSource] = useState<Citation | null>(null);
+  const sourcePanel = useRef<HTMLElement>(null);
+  const [pageText, setPageText] = useState<string[]>([]);
+  const [pageTextError, setPageTextError] = useState("");
   const [view, setView] = useState<"workspace" | "history">("workspace");
   const [busy, setBusy] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -101,16 +106,36 @@ export default function App({ authenticated = false }: { authenticated?: boolean
   const [connectionError, setConnectionError] = useState("");
   const [notice, setNotice] = useState("");
   const [thread, setThread] = useState<ThreadTurn[]>([]);
-  const [overview, setOverview] = useState<SummaryResponse | null>(null);
+  const [overview, setOverview] = useState<SummaryPanel | null>(null);
   const [overviewBusy, setOverviewBusy] = useState(false);
-  const [detailed, setDetailed] = useState<SummaryResponse | null>(null);
+  const [detailed, setDetailed] = useState<SummaryPanel | null>(null);
   const [showKeyPoints, setShowKeyPoints] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const questionField = useRef<HTMLTextAreaElement>(null);
   const lastSnapshot = useRef("");
   const ready = documents.filter((d) => d.status === "ready");
-  const pages = ready.reduce((total, d) => total + (d.page_count ?? 0), 0);
   const scopedDoc = ready.find((d) => d.id === scope);
-  const codingReady = readiness?.coding?.reachable ?? true;
+  const summary = overview?.content ?? detailed?.content;
+  const sourceDocument = documents.find((doc) => doc.id === source?.document_id);
+  const sourceKind = sourceDocument?.kind ?? "pdf";
+  const codingReady = readiness?.coding
+    ? readiness.coding.reachable && readiness.coding.model_available : true;
+  const currentModel = mode === "knowledge" ? readiness?.model : readiness?.coding;
+
+  useEffect(() => {
+    setPageText([]);
+    setPageTextError("");
+    if (!source) return;
+    if (window.matchMedia("(max-width: 880px)").matches) {
+      sourcePanel.current?.scrollIntoView({ block: "start" });
+    }
+    if (sourceKind === "pdf") return;
+    let active = true;
+    request<{ passages: string[] }>(`/documents/${source.document_id}/pages/${source.page}/text`)
+      .then(({ passages }) => { if (active) setPageText(passages); })
+      .catch((e) => { if (active) setPageTextError(e.message); });
+    return () => { active = false; };
+  }, [source, sourceKind]);
 
   useEffect(() => {
     let active = true;
@@ -138,11 +163,12 @@ export default function App({ authenticated = false }: { authenticated?: boolean
       if (active) timer = setTimeout(refresh, 3000);
     }
     void refresh();
-    request<(QueryResult | AssistantRun)[]>("/history")
+    const initialRevision = historyRevision.current;
+    request<Conversation[]>("/conversations")
       .then((h) => {
-        if (active) setHistory(h);
+        if (active && historyRevision.current === initialRevision) setHistory(h);
       })
-      .catch(() => {});
+      .catch((e) => { if (active) setError(e.message); });
     return () => {
       active = false;
       clearTimeout(timer);
@@ -157,7 +183,12 @@ export default function App({ authenticated = false }: { authenticated?: boolean
     setDetailed(null);
     setShowKeyPoints(false);
     setThread([]);
+    setEarlierRuns([]);
     setResult(null);
+    if (mode === "coding") {
+      setAssistant(null);
+      setAssistantThread([]);
+    }
     setSource(null);
     setError("");
     setNotice("");
@@ -166,41 +197,63 @@ export default function App({ authenticated = false }: { authenticated?: boolean
   }
 
   function switchMode(next: Mode) {
-    if (mode === next) return;
-    setMode(next);
-    setResult(null);
-    setAssistant(null);
-    setAssistantThread([]);
-    setShowAttach(false);
-    setError("");
-    setNotice("");
-    if (next !== "knowledge") {
-      setTask(next === "coding" ? "auto" : "auto");
+    if (mode === next) {
+      setView("workspace");
+      return;
     }
+    resetChat();
+    setMode(next);
+    setTask("auto");
   }
 
-  // Load the selected document's cached overview; a missing one is generated on demand.
+  function resetChat() {
+    scopeState.current.revision += 1;
+    setBusy(false);
+    setOverviewBusy(false);
+    setResult(null);
+    setAssistant(null);
+    setThread([]);
+    setAssistantThread([]);
+    setEarlierRuns([]);
+    setShowAttach(false);
+    setCodeInput("");
+    setErrorInput("");
+    setSource(null);
+    setQuestion("");
+    setError("");
+    setNotice("");
+    setView("workspace");
+  }
+
+  function recordRun(run: Run) {
+    const id = run.conversation_id ?? run.id;
+    if (deletedConversations.current.has(id)) return false;
+    historyRevision.current += 1;
+    setHistory((items) => [
+      items.find((item) => item.id === id) ??
+        { id, mode: "kind" in run ? run.kind : "knowledge", title: run.question },
+      ...items.filter((item) => item.id !== id),
+    ]);
+    return true;
+  }
+
   useEffect(() => {
     let active = true;
-    let loadedAt = 0;
     if (!scope) return;
-    const pull = () => {
-      request<SummaryResponse>(`/documents/${scope}/summary?kind=overview`)
-        .then((row) => {
-          if (active && row.status === "ready" && (row as { created_at?: number }).created_at !== loadedAt) {
-            loadedAt = (row as { created_at?: number }).created_at ?? 0;
-            setOverview(row);
-          }
-        })
-        .catch(() => {});
-    };
-    pull();
-    const timer = setInterval(pull, 5000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [scope]);
+    request<SummaryResponse>(`/documents/${scope}/summary?kind=overview`)
+      .then((row) => { if (active && row.status === "ready") setOverview(row); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [scope, scopedDoc?.summary_status]);
+
+  useEffect(() => {
+    if (!scope || scopedDoc?.detailed_summary_status !== "ready") return;
+    let active = true;
+    request<SummaryResponse>(`/documents/${scope}/summary?kind=detailed`)
+      .then((row) => { if (active && row.status === "ready") setDetailed(row); })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [scope, scopedDoc?.detailed_summary_status]);
 
   async function upload(file?: File) {
     if (!file || uploading) return;
@@ -235,7 +288,10 @@ export default function App({ authenticated = false }: { authenticated?: boolean
     }
   }
 
-  async function ask(event?: FormEvent, overrideQuestion?: string, selectedScope = scope) {
+  async function ask(
+    event?: FormEvent, overrideQuestion?: string, selectedScope = scope,
+    conversationId = selectedScope === scope ? result?.conversation_id : undefined,
+  ) {
     event?.preventDefault();
     const asked = (overrideQuestion ?? question).trim();
     if (!asked || busy) return;
@@ -252,8 +308,10 @@ export default function App({ authenticated = false }: { authenticated?: boolean
         body: JSON.stringify({
           question: asked,
           document_ids: selectedScope ? [selectedScope] : [],
-          retrieval_mode:
-            retrievalMode || readiness?.default_retrieval_mode || "bm25",
+          conversation_id: conversationId,
+          retrieval_mode: ["coverage", "summary"].includes(retrievalMode)
+            ? readiness?.default_retrieval_mode ?? "bm25"
+            : retrievalMode || readiness?.default_retrieval_mode || "bm25",
           conversation: (selectedScope === scope ? thread : []).slice(-2).map((turn) => ({
             question: turn.question,
             answer: turn.answer,
@@ -261,8 +319,11 @@ export default function App({ authenticated = false }: { authenticated?: boolean
           })),
         }),
       });
-      setHistory((h) => [answer, ...h].slice(0, 20));
+      if (!recordRun(answer)) return;
       if (revision !== scopeState.current.revision) return;
+      if (result && answer.conversation_id && result.conversation_id === answer.conversation_id) {
+        setEarlierRuns((runs) => [...runs, result]);
+      }
       setResult(answer);
       if (overrideQuestion !== undefined) setQuestion(overrideQuestion);
       const answerText = answer.claims
@@ -294,7 +355,7 @@ export default function App({ authenticated = false }: { authenticated?: boolean
     if (!asked || busy) return;
     if (mode === "coding" && !codingReady) {
       setError(
-        `The coding model is unavailable (${readiness?.coding?.model ?? "unknown"}). Start the provider or check OMNIRAG_CODE_PROVIDER settings.`,
+        `The assistant model is unavailable (${readiness?.coding?.model ?? "unknown"}).`,
       );
       return;
     }
@@ -306,28 +367,35 @@ export default function App({ authenticated = false }: { authenticated?: boolean
     setView("workspace");
     try {
       const path = mode === "coding" ? "/coding/assist" : "/assistant/chat";
+      const chat = {
+        question: asked,
+        conversation_id: assistant?.conversation_id,
+        conversation: assistantThread.slice(-2),
+      };
       const body =
         mode === "coding"
           ? {
-              question: asked,
+              ...chat,
               task,
               code: codeInput,
               error: errorInput,
               document_ids: scope ? [scope] : [],
-              conversation: assistantThread.slice(-2),
             }
-          : { question: asked, conversation: assistantThread.slice(-2) };
+          : chat;
       const run = await request<AssistantRun>(path, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      setHistory((h) => [run, ...h].slice(0, 20));
+      if (!recordRun(run)) return;
       if (revision !== scopeState.current.revision) return;
+      if (assistant && run.conversation_id && assistant.conversation_id === run.conversation_id) {
+        setEarlierRuns((runs) => [...runs, assistant]);
+      }
       setAssistant(run);
       if (overrideQuestion !== undefined) setQuestion(overrideQuestion);
       setAssistantThread((t) =>
-        [...t, { question: asked, answer: run.answer.slice(0, 2000) }].slice(-2),
+        [...t, { question: asked.slice(0, 2000), answer: run.answer.slice(0, 2000) }].slice(-2),
       );
       setCodeInput("");
       setErrorInput("");
@@ -382,35 +450,28 @@ export default function App({ authenticated = false }: { authenticated?: boolean
     }
   }
 
-  async function generateSummary(kind: "overview" | "detailed") {
+  async function generateSummary() {
     if (!scope || overviewBusy) return;
     const revision = scopeState.current.revision;
     setOverviewBusy(true);
     setError("");
     try {
-      const row = await request<SummaryResponse>(
+      const result = await request<QueryResult>(
         `/documents/${scope}/summary`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ kind }),
+          body: JSON.stringify({ kind: "detailed" }),
         },
         600_000,
       );
-      if (revision !== scopeState.current.revision) return;
-      if (row.status === "ready") {
-        if (kind === "overview") {
-          setOverview(row);
-          setNotice("Document overview is ready.");
-        } else {
-          setDetailed(row);
+      if (result.status === "answered" && result.summary) {
+        recordRun(result);
+        if (revision === scopeState.current.revision) {
+          setDetailed({ content: result.summary, coverage: result.coverage ?? null });
         }
-      } else {
-        setError(
-          row.error
-            ? `Summary failed: ${row.error}`
-            : "Summary could not be generated.",
-        );
+      } else if (revision === scopeState.current.revision) {
+        setError(result.reason || "Summary could not be generated.");
       }
     } catch (e) {
       if (revision === scopeState.current.revision) setError((e as Error).message);
@@ -419,19 +480,63 @@ export default function App({ authenticated = false }: { authenticated?: boolean
     }
   }
 
-  function openHistory(item: QueryResult | AssistantRun) {
-    if ("kind" in item) {
-      switchMode(item.kind === "coding" ? "coding" : "general");
-      setAssistant(item);
-      setResult(null);
-    } else {
-      switchMode("knowledge");
-      setResult(item);
-      setRetrievalMode(item.retrieval_mode);
+  async function openHistory(conversation: Conversation) {
+    const revision = ++scopeState.current.revision;
+    setBusy(false);
+    setError("");
+    try {
+      const runs = await request<Run[]>(`/conversations/${conversation.id}`);
+      if (revision !== scopeState.current.revision || deletedConversations.current.has(conversation.id)) return;
+      const item = runs.at(-1);
+      if (!item) return;
+      resetChat();
+      const assistantRuns = runs.filter((run): run is AssistantRun => "kind" in run);
+      if ("kind" in item) {
+        setMode(item.kind === "coding" ? "coding" : "general");
+        setScope(item.document_ids?.[0] ?? "");
+        setAssistant(item);
+        setAssistantThread(assistantRuns.slice(-2).map((run) => ({
+          question: run.question.slice(0, 2000), answer: run.answer.slice(0, 2000),
+        })));
+      } else {
+        setMode("knowledge");
+        setScope(item.scope?.document_ids[0] ?? "");
+        setResult(item);
+        if (!["coverage", "summary"].includes(item.retrieval_mode)) {
+          setRetrievalMode(item.retrieval_mode);
+        }
+        setThread(runs.filter((run): run is QueryResult => !("kind" in run)).slice(-2).map((run) => ({
+          question: run.question,
+          answer: run.claims.map((claim) => claim.text).join(" ").slice(0, 600),
+          documentIds: run.scope?.document_ids ?? [],
+        })));
+      }
+      setEarlierRuns(runs.slice(0, -1));
+      setQuestion(item.question);
+    } catch (e) {
+      setError((e as Error).message);
     }
-    setQuestion(item.question);
-    setSource(null);
-    setView("workspace");
+  }
+
+  async function deleteChat(conversation: Conversation) {
+    if (deleting || !window.confirm(`Delete “${conversation.title}” and all its messages?`)) return;
+    setDeleting(conversation.id);
+    setError("");
+    try {
+      await request(`/conversations/${conversation.id}`, { method: "DELETE" });
+      deletedConversations.current.add(conversation.id);
+      historyRevision.current += 1;
+      setHistory((items) => items.filter((item) => item.id !== conversation.id));
+      if ((result?.conversation_id ?? assistant?.conversation_id) === conversation.id) {
+        resetChat();
+        setView("history");
+      }
+      setNotice("Chat deleted.");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setDeleting(null);
+    }
   }
 
   const renderAssistantCard = (run: AssistantRun, isHistory = false) => (
@@ -493,11 +598,11 @@ export default function App({ authenticated = false }: { authenticated?: boolean
 
   function selectCandidate(id: string) {
     setScope(id);
-    void ask(undefined, result?.question ?? question, id);
+    void ask(undefined, result?.question ?? question, id, result?.conversation_id);
   }
 
   const renderAnswerCard = (item: QueryResult, isHistory = false) => (
-    <section className="answer-card" aria-label="Answer">
+    <section className="answer-card" aria-label={isHistory ? "Earlier response" : "Answer"}>
       <div className="answer-top">
         <span>
           <BookOpen size={17} />
@@ -681,66 +786,49 @@ export default function App({ authenticated = false }: { authenticated?: boolean
               className={view === "workspace" ? "active" : ""}
               onClick={() => setView("workspace")}
             >
-              <Search size={15} /> Discover
+              <Search size={15} /> Workspace
             </button>
             <button
               className={view === "history" ? "active" : ""}
               onClick={() => setView("history")}
             >
-              <History size={15} /> Query history{" "}
-              <span className="nav-count">{history.length}</span>
+              <History size={15} /> Chat history
+            </button>
+            <button
+              className="documents-toggle"
+              type="button"
+              aria-controls="documents-sidebar"
+              aria-expanded={documentsOpen && !source}
+              onClick={() => {
+                setSource(null);
+                setDocumentsOpen(source ? true : !documentsOpen);
+              }}
+            >
+              <PanelRightOpen size={16} /> Documents
             </button>
           </nav>
           <div
             className={`model-state ${
-              readiness?.model.model_available ? "online" : ""
+              currentModel?.model_available ? "online" : ""
             }`}
           >
             <span />
             {connectionError
               ? "API offline"
-              : readiness?.model.model_available
-                ? "Local model ready"
-                : "Model unavailable"}
+              : !currentModel ? "Checking model…"
+                : currentModel.model_available ? "Model ready" : "Model unavailable"}
           </div>
         </div>
       </header>
       <div className={`workspace-body ${source ? "has-source" : ""}`}>
           <main>
             <div className="page-heading">
-              <div>
-                <div className="eyebrow">
-                  {view === "history"
-                    ? "KNOWLEDGE, WITH EVIDENCE"
-                    : mode === "coding"
-                      ? "CODE, DEBUGGED AND IMPROVED"
-                      : mode === "general"
-                        ? "GENERAL ASSISTANT"
-                        : "KNOWLEDGE, WITH EVIDENCE"}
-                </div>
-                <h1>
-                  {view === "history"
-                    ? "Your research trail"
-                    : mode === "coding"
-                      ? "Write, debug and improve code."
-                      : mode === "general"
-                        ? "Ask anything."
-                        : "Discover your documents."}
-                </h1>
-                <p>
-                  {view === "history"
-                    ? "Ask a question. Follow the evidence back to its source."
-                    : mode === "coding"
-                      ? "Describe a task, paste code, or ground requests in your documents."
-                      : mode === "general"
-                        ? "General conversation, independent of your documents."
-                        : "Ask a question. Follow the evidence back to its source."}
-                </p>
-              </div>
-              <div className="index-stat">
-                <strong>{pages}</strong>
-                <span>pages indexed</span>
-              </div>
+              <h1>{view === "history" ? "Chat history"
+                : mode === "coding" ? "Coding Assistant"
+                : mode === "general" ? "General AI" : "Knowledge Assistant"}</h1>
+              <button className="new-chat" type="button" onClick={resetChat}>
+                <Plus size={16} /> New chat
+              </button>
             </div>
             {(error || connectionError) && (
               <div className="alert error" role="alert">
@@ -794,7 +882,7 @@ export default function App({ authenticated = false }: { authenticated?: boolean
                 </button>
               </div>
             )}
-            {readiness?.model.reachable === false && (
+            {mode === "knowledge" && readiness?.model.reachable === false && (
               <div className="alert warning" role="status">
                 <CircleAlert size={17} />
                 <span>
@@ -803,7 +891,7 @@ export default function App({ authenticated = false }: { authenticated?: boolean
                 </span>
               </div>
             )}
-            {readiness?.model.reachable &&
+            {mode === "knowledge" && readiness?.model.reachable &&
               !readiness?.model.model_available && (
                 <div className="alert warning" role="status">
                   <CircleAlert size={17} />
@@ -818,34 +906,25 @@ export default function App({ authenticated = false }: { authenticated?: boolean
               <div className="history-list">
                 {history.length ? (
                   history.map((item) => (
-                    <button key={item.id} onClick={() => openHistory(item)}>
-                      <span>
-                        <strong>{item.question}</strong>
-                        <small>
-                          {"kind" in item
-                            ? item.kind === "coding"
-                              ? `Code ${codingTaskNames[item.task] ?? item.task} answer`
-                              : "Assistant answer"
-                            : item.status === "answered"
-                              ? item.verification === "document_summary"
-                                ? "Document summary"
-                                : "Cited answer"
-                              : item.status === "clarification_needed"
-                                ? "Needed a document choice"
-                                : statusLabels[item.status] ?? item.status}{" "}
-                          · {(item.timings.total_ms / 1000).toFixed(1)} s
-                        </small>
-                      </span>
-                      <ArrowUpRight size={20} />
-                    </button>
+                    <div className="history-row" key={item.id}>
+                      <button className="history-open" onClick={() => void openHistory(item)}>
+                        <span>
+                          <strong>{item.title}</strong>
+                          <small>{item.mode === "coding" ? "Coding Assistant"
+                            : item.mode === "chat" ? "General AI" : "Knowledge Assistant"}</small>
+                        </span>
+                      </button>
+                      <button
+                        className="history-delete"
+                        aria-label={`Delete chat ${item.title}`}
+                        disabled={deleting !== null}
+                        onClick={() => void deleteChat(item)}
+                      >
+                        <Trash2 size={17} />
+                      </button>
+                    </div>
                   ))
-                ) : (
-                  <div className="empty-state">
-                    <History size={30} />
-                    <h2>No questions yet</h2>
-                    <p>Your completed queries will be saved here.</p>
-                  </div>
-                )}
+                ) : <p className="empty-state">No saved chats.</p>}
               </div>
             ) : (
               <>
@@ -866,7 +945,7 @@ export default function App({ authenticated = false }: { authenticated?: boolean
                   <label htmlFor="question">
                     {mode === "knowledge" ? (
                       <>
-                        <Search size={17} /> Ask your workspace
+                        <Search size={17} /> Ask your documents
                         {scopedDoc ? ` · ${scopedDoc.name}` : ""}
                       </>
                     ) : mode === "coding" ? (
@@ -876,22 +955,17 @@ export default function App({ authenticated = false }: { authenticated?: boolean
                       </>
                     ) : (
                       <>
-                        <MessagesSquare size={17} /> Ask anything
+                        <MessagesSquare size={17} /> Your question
                       </>
                     )}
                   </label>
                   <textarea
                     id="question"
+                    ref={questionField}
                     value={question}
-                    maxLength={4000}
+                    maxLength={mode === "knowledge" ? 1200 : 4000}
                     rows={3}
-                    placeholder={
-                      mode === "knowledge"
-                        ? "What would you like to uncover?"
-                        : mode === "coding"
-                          ? "e.g. Write a Python function that checks whether a number is prime."
-                          : "Ask a general question — no documents involved."
-                    }
+                    placeholder={mode === "coding" ? "Describe a coding task…" : "Enter a question…"}
                     onChange={(e) => setQuestion(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
@@ -1030,7 +1104,7 @@ export default function App({ authenticated = false }: { authenticated?: boolean
                       </span>
                       <div className="overview-actions">
                         <button
-                          onClick={() => void generateSummary("detailed")}
+                          onClick={() => void generateSummary()}
                           disabled={overviewBusy}
                         >
                           {overviewBusy ? (
@@ -1042,11 +1116,11 @@ export default function App({ authenticated = false }: { authenticated?: boolean
                         </button>
                         <button
                           onClick={() => setShowKeyPoints((value) => !value)}
-                          disabled={!overview}
+                          disabled={!summary}
                         >
                           <ListChecks size={14} /> Show key points
                         </button>
-                        <button onClick={() => input.current?.focus()}>
+                        <button onClick={() => questionField.current?.focus()}>
                           <MessageCircleQuestion size={14} /> Ask a question
                         </button>
                       </div>
@@ -1056,21 +1130,21 @@ export default function App({ authenticated = false }: { authenticated?: boolean
                         Reading the document and writing an overview…
                       </p>
                     )}
-                    {overview?.content && (
+                    {summary && (
                       <>
-                        {overview.content.summary && (
-                          <p className="overview-summary">{overview.content.summary}</p>
+                        {summary.summary && (
+                          <p className="overview-summary">{summary.summary}</p>
                         )}
-                        {!!overview.content.topics?.length && (
+                        {!!summary.topics?.length && (
                           <div className="topic-chips">
-                            {overview.content.topics.map((topic) => (
+                            {summary.topics.map((topic) => (
                               <span key={topic}>{topic}</span>
                             ))}
                           </div>
                         )}
-                        {showKeyPoints && !!overview.content.key_points?.length && (
+                        {showKeyPoints && !!summary.key_points?.length && (
                           <ul className="key-points">
-                            {overview.content.key_points.map((point, i) => (
+                            {summary.key_points.map((point, i) => (
                               <li key={i}>
                                 {point.text}
                                 {point.pages.length > 0 && (
@@ -1093,18 +1167,18 @@ export default function App({ authenticated = false }: { authenticated?: boolean
                             ))}
                           </ul>
                         )}
-                        {showKeyPoints && overview.content.key_points?.length === 0 && (
+                        {showKeyPoints && summary.key_points?.length === 0 && (
                           <p className="overview-loading">
                             No key points survived support checking. Generate a
                             detailed summary for section notes.
                           </p>
                         )}
-                        {!!overview.content.suggested_questions?.length && (
+                        {!!summary.suggested_questions?.length && (
                           <div className="suggested-row">
                             <span className="suggested-label">
                               <Lightbulb size={14} /> Try asking
                             </span>
-                            {overview.content.suggested_questions.map((suggestion) => (
+                            {summary.suggested_questions.map((suggestion) => (
                               <button
                                 key={suggestion}
                                 onClick={() => void ask(undefined, suggestion)}
@@ -1116,15 +1190,15 @@ export default function App({ authenticated = false }: { authenticated?: boolean
                         )}
                       </>
                     )}
-                    {!overview && !overviewBusy && (
+                    {!summary && !overviewBusy && (
                       <p className="overview-loading">
-                        No overview yet. “Summarize document” creates one.
+                        No summary yet.
                       </p>
                     )}
                     {detailed?.content && (
                       <div className="detailed-block">
                         <h3>Detailed summary</h3>
-                        {detailed.content.summary && (
+                        {detailed.content.summary && detailed.content.summary !== summary?.summary && (
                           <p>{detailed.content.summary}</p>
                         )}
                         {(detailed.content.sections ?? []).map((section, i) => (
@@ -1176,85 +1250,24 @@ export default function App({ authenticated = false }: { authenticated?: boolean
                 {mode === "knowledge"
                   ? result && !busy && renderAnswerCard(result)
                   : assistant && !busy && renderAssistantCard(assistant)}
-                {mode === "knowledge"
-                  ? result &&
-                    !busy &&
-                    result.status === "answered" &&
-                    thread.length > 0 && (
-                      <p className="followup-hint">
-                        Ask a follow-up — the last exchange stays in context for
-                        references like “it” or “they”.
-                      </p>
-                    )
-                  : assistant && !busy && assistantThread.length > 0 && (
-                      <p className="followup-hint">
-                        Ask a follow-up — the previous exchanges stay in context.
-                      </p>
-                    )}
-                {mode !== "knowledge" && !assistant && !busy && (
-                  <div className="starting-point">
-                    <div className="section-label">
-                      {mode === "coding" ? "A STARTING POINT" : "TRY ASKING"}
-                    </div>
-                    {(mode === "coding" ? codingExamples : [
-                      "Explain the difference between HTTP GET and POST.",
-                      "What are the trade-offs of microservices?",
-                    ]).map((example) => (
-                      <button
-                        key={example}
-                        onClick={() => setQuestion(example)}
-                      >
-                        {example}
-                        <ArrowUpRight size={16} />
-                      </button>
+                {earlierRuns.length > 0 && (
+                  <details className="previous-messages">
+                    <summary>Earlier messages ({earlierRuns.length})</summary>
+                    {earlierRuns.map((run) => (
+                      <div key={run.id}>
+                        {"kind" in run ? renderAssistantCard(run, true) : renderAnswerCard(run, true)}
+                      </div>
                     ))}
-                    <p>
-                      {mode === "coding"
-                        ? "Select a document above to ground code requests in your uploaded documentation."
-                        : "General questions do not use your documents."}
-                    </p>
-                  </div>
+                  </details>
                 )}
-                {mode === "knowledge" && !result && !busy && !scopedDoc && (
-                  <div className="starting-point">
-                    <div className="section-label">A STARTING POINT</div>
-                    {examples.map((example) => (
-                      <button
-                        key={example}
-                        onClick={() => setQuestion(example)}
-                      >
-                        {example}
-                        <ArrowUpRight size={16} />
-                      </button>
-                    ))}
-                    <p>
-                      These questions use the included fictional procurement
-                      sample.
-                    </p>
-                  </div>
-                )}
-                {mode === "knowledge" && !result && !busy && (
-                  <div className="empty-state">
-                    <div className="empty-icon">
-                      <Layers3 size={28} />
-                    </div>
-                    <h2>Your knowledge starts here.</h2>
-                    <p>
-                      Upload a PDF to build your first searchable collection.
-                      <br />
-                      Every answer keeps its evidence within reach.
-                    </p>
-                  </div>
+                {mode === "knowledge" && !result && !busy && documents.length === 0 && (
+                  <p className="empty-state">Add a document to ask your first question.</p>
                 )}
               </>
             )}
-            <footer className="main-footer">
-              <span>Advanced Rag</span>
-              <span>Text & scanned PDFs · Local inference</span>
-            </footer>
           </main>
           {source ? (
-            <aside className="source-panel" aria-label="Source viewer">
+            <aside ref={sourcePanel} className="source-panel" aria-label="Source viewer">
               <div className="source-header">
                 <span>
                   <FileText size={17} /> Source evidence
@@ -1268,21 +1281,22 @@ export default function App({ authenticated = false }: { authenticated?: boolean
               </div>
               <h2>{source.document_name}</h2>
               <div className="source-location">
-                PAGE {source.page}
+                <span>{sourceDocument?.kind === "url" ? "Web page" : `Page ${source.page}`}</span>
                 <div className="source-links">
-                  <a
-                    href={fileUrl(source.document_id, source.page)}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Open PDF <ArrowUpRight size={14} />
-                  </a>
-                  <a
-                    href={fileUrl(source.document_id, source.page)}
-                    download={source.document_name}
-                  >
-                    Download <Download size={13} />
-                  </a>
+                  {sourceKind === "pdf" ? (
+                    <>
+                      <a href={fileUrl(source.document_id, source.page)} target="_blank" rel="noreferrer">
+                        Open PDF <ArrowUpRight size={14} />
+                      </a>
+                      <a href={fileUrl(source.document_id, source.page)} download={source.document_name}>
+                        Download <Download size={13} />
+                      </a>
+                    </>
+                  ) : sourceDocument?.source_url ? (
+                    <a href={sourceDocument.source_url} target="_blank" rel="noreferrer">
+                      Open web page <ArrowUpRight size={14} />
+                    </a>
+                  ) : null}
                 </div>
               </div>
               {source.quote && <blockquote>{source.quote}</blockquote>}
@@ -1292,22 +1306,30 @@ export default function App({ authenticated = false }: { authenticated?: boolean
                   quote with the original page.
                 </p>
               )}
-              <img
-                key={`${source.document_id}:${source.page}`}
-                className="page-preview"
-                title={`Page ${source.page} rendered locally from the original PDF`}
-                alt={`Page ${source.page} of ${source.document_name}`}
-                src={pagePreviewUrl(source.document_id, source.page)}
-              />
-              <p className="source-footnote">
-                The quote is shown above; the page image is rendered locally from
-                the original PDF. Use “Open PDF” for the full document.
-              </p>
+              {sourceKind === "pdf" ? (
+                <img
+                  key={`${source.document_id}:${source.page}`}
+                  className="page-preview"
+                  alt={`Page ${source.page} of ${source.document_name}`}
+                  src={pagePreviewUrl(source.document_id, source.page)}
+                />
+              ) : pageTextError ? (
+                <p role="status">{pageTextError}</p>
+              ) : (
+                <div className="source-text">
+                  {pageText.length ? pageText.map((passage, i) => <p key={i}>{passage}</p>)
+                    : <p role="status">Loading indexed text…</p>}
+                </div>
+              )}
             </aside>
           ) : (
-            <aside className="side-rail" aria-label="Documents and tools">
+            <aside
+              id="documents-sidebar"
+              className={`side-rail ${documentsOpen ? "open" : ""}`}
+              aria-label="Documents and tools"
+            >
               <div className="section-label">
-                <span>YOUR DOCUMENTS</span>
+                <span>Documents</span>
                 <span>{documents.length}</span>
               </div>
               <button
@@ -1366,9 +1388,7 @@ export default function App({ authenticated = false }: { authenticated?: boolean
               <div className="document-list" aria-live="polite">
                 {documents.length === 0 && (
                   <p className="empty-docs">
-                    Your sources will appear here.
-                    <br />
-                    Upload a document or add a web page.
+                    No documents.
                   </p>
                 )}
                 {documents.map((doc) => (
@@ -1482,11 +1502,10 @@ export default function App({ authenticated = false }: { authenticated?: boolean
               <div className="rail-footer">
                 <span className="phase-dot" />
                 <div>
-                  <strong>Grounded answers · summaries</strong>
                   <small>
                     {authenticated
                       ? "Private owner · local storage"
-                      : "Local development · no authentication"}
+                      : "Local development · sign-in disabled"}
                   </small>
                 </div>
               </div>

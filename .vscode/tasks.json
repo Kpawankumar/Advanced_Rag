@@ -1,0 +1,16 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Start Advanced Rag (Windows)",
+			"command": "cmd.exe",
+			"args": [
+				"/d",
+				"/c",
+				"call",
+				"Open Advanced Rag.bat"
+			],
+			"isBackground": true
+		}
+	]
+}

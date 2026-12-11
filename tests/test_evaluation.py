@@ -18,7 +18,7 @@ from omnirag.evaluation import (
 from omnirag.generation import AnswerDraft, CitationDraft, ClaimDraft
 from pypdf import PdfReader
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
     "evaluate_quality", ROOT / "scripts/evaluate_quality.py"
 )

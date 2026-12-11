@@ -20,7 +20,7 @@ from reportlab.pdfgen import canvas
 from .conftest import make_pdf
 from .test_workflow import upload
 
-EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 requires_tesseract = pytest.mark.skipif(not shutil.which("tesseract"), reason="Tesseract required")
 
 

@@ -4,6 +4,7 @@ import hashlib
 import logging
 import threading
 import time
+from functools import lru_cache
 from uuid import NAMESPACE_URL, uuid5
 
 from qdrant_client import QdrantClient, models
@@ -56,6 +57,8 @@ class HybridIndex:
 
     def open(self):
         self.encoders = self.encoders or LocalEncoders(self.settings)
+        self.encode_query = lru_cache(maxsize=128)(self.encoders.query)
+        self.rerank = lru_cache(maxsize=32)(self.encoders.rerank)
         self.collection = f"chunks_{self.encoders.signature}"
         # Exactly one API process owns this path. All access is serialized by self.lock.
         self.client = QdrantClient(
@@ -203,6 +206,7 @@ class HybridIndex:
             return
         try:
             with self.lock:
+                self.rerank.cache_clear()
                 self.client.delete(
                     self.collection,
                     models.FilterSelector(
@@ -238,7 +242,7 @@ class HybridIndex:
         if not ids:
             return []
         try:
-            vector = self.encoders.query(question)
+            vector = self.encode_query(question)
         except ValueError as exc:
             raise RetrievalError("RETRIEVAL_INPUT", str(exc), 422) from exc
         hits = self.client.query_points(
@@ -254,27 +258,29 @@ class HybridIndex:
                 ]
             ),
         ).points
-        rows, seen = [], set()
+        keys = list(dict.fromkeys(hit.payload["chunk_id"] for hit in hits))
+        if not keys:
+            return []
         with connection(self.settings.database) as con:
-            for hit in hits:
-                key = hit.payload["chunk_id"]
-                if key in seen:
-                    continue
-                row = con.execute(
-                    """SELECT c.id chunk_id, c.document_id, c.page, c.text,
-                    d.name document_name, COALESCE(p.method,'native') extraction_method
-                    FROM chunks c JOIN documents d ON d.id=c.document_id
-                    LEFT JOIN page_extractions p ON p.document_id=c.document_id AND p.page=c.page
-                    WHERE c.id=? AND d.status='ready'""",
-                    (key,),
-                ).fetchone()
-                if (
-                    row
-                    and row["document_id"] in ids
-                    and text_hash(row["text"]) == hit.payload["text_hash"]
-                ):
-                    rows.append({**dict(row), "score": float(hit.score)})
-                    seen.add(key)
+            matches = con.execute(
+                f"""SELECT c.id chunk_id, c.document_id, c.page, c.ordinal, c.text,
+                d.name document_name, COALESCE(p.method,'native') extraction_method
+                FROM chunks c JOIN documents d ON d.id=c.document_id
+                LEFT JOIN page_extractions p ON p.document_id=c.document_id AND p.page=c.page
+                WHERE c.id IN ({','.join('?' for _ in keys)}) AND d.status='ready'""",
+                keys,
+            )
+            allowed = set(ids)
+            current = {
+                row["chunk_id"]: (dict(row), text_hash(row["text"]))
+                for row in matches if row["document_id"] in allowed
+            }
+        rows = []
+        for hit in hits:
+            key = hit.payload["chunk_id"]
+            if key in current and current[key][1] == hit.payload["text_hash"]:
+                row, _ = current.pop(key)
+                rows.append({**row, "score": float(hit.score)})
         rows.sort(key=lambda row: (-row["score"], row["chunk_id"]))
         return rows[: self.settings.retrieval_candidates]
 
@@ -283,7 +289,7 @@ class HybridIndex:
             raise RetrievalError(
                 "RETRIEVAL_UNAVAILABLE", self.error or "Retrieval models are loading."
             )
-        if not self.lock.acquire(blocking=False):
+        if not self.lock.acquire(timeout=1):
             raise RetrievalError(
                 "RETRIEVAL_BUSY", "Semantic search is busy indexing or searching.", 429
             )
@@ -296,7 +302,7 @@ class HybridIndex:
             )
             fused = reciprocal_rank_fusion([lexical, dense])[: self.settings.retrieval_candidates]
             if mode == "hybrid_rerank" and fused:
-                scores = self.encoders.rerank(question, [row["text"] for row in fused])
+                scores = self.rerank(question, tuple(row["text"] for row in fused))
                 if len(scores) != len(fused):
                     raise ValueError("Reranking count mismatch")
                 fused = [

@@ -34,7 +34,7 @@ for (const sample of [
     request,
   }) => {
     test.skip(
-      process.env.OMNIRAG_E2E_MODEL !== "1",
+      process.env.ADVANCED_RAG_E2E_MODEL !== "1",
       "Requires actual local Ollama.",
     );
     test.setTimeout(360_000);
@@ -80,7 +80,7 @@ for (const sample of [
     await page.getByLabel("Document scope").selectOption(id);
     await page.getByLabel("Search method").selectOption("hybrid_rerank");
     const question = sample.question;
-    await page.getByLabel("Ask your workspace").fill(question);
+    await page.getByLabel("Ask your documents").fill(question);
     const answerPending = page.waitForResponse(
       (r) =>
         r.url().endsWith("/api/v1/queries") && r.request().method() === "POST",
@@ -136,7 +136,7 @@ for (const sample of [
       fullPage: true,
     });
     await page.reload();
-    await page.getByRole("button", { name: /Query history/ }).click();
+    await page.getByRole("button", { name: /Chat history/ }).click();
     await page
       .getByRole("button", { name: new RegExp(sample.history) })
       .first()

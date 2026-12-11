@@ -26,7 +26,7 @@ async function uploadFresh(page: Page, fixture = "procurement_sample.pdf") {
 }
 
 async function ask(page: Page, question: string) {
-  await page.getByLabel("Ask your workspace").fill(question);
+  await page.getByLabel("Ask your documents").fill(question);
   const pending = page.waitForResponse(
     (r) =>
       r.url().endsWith("/api/v1/queries") && r.request().method() === "POST",
@@ -61,7 +61,7 @@ test("fresh browser upload, no-match abstention and saved history", async ({
   const source = await request.get(`/api/v1/documents/${doc.id}/file`);
   expect(await source.body()).toEqual(doc.buffer);
   await page.reload();
-  await page.getByRole("button", { name: /Query history/ }).click();
+  await page.getByRole("button", { name: /Chat history/ }).click();
   await page
     .getByRole("button", { name: new RegExp(question.replace("?", "\\?")) })
     .first()
@@ -94,8 +94,8 @@ test("actual Ollama answers, page citations and keyword-overlap abstention", asy
   request,
 }) => {
   test.skip(
-    process.env.OMNIRAG_E2E_MODEL !== "1",
-    "Set OMNIRAG_E2E_MODEL=1 with local Ollama running.",
+    process.env.ADVANCED_RAG_E2E_MODEL !== "1",
+    "Set ADVANCED_RAG_E2E_MODEL=1 with local Ollama running.",
   );
   test.setTimeout(420_000);
   const errors: string[] = [];

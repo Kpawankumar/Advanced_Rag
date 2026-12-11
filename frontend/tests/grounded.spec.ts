@@ -23,7 +23,7 @@ async function uploadFresh(page: Page, fixture = "procurement_sample.pdf") {
 }
 
 async function ask(page: Page, question: string) {
-  await page.getByLabel("Ask your workspace").fill(question);
+  await page.getByLabel("Ask your documents").fill(question);
   const pending = page.waitForResponse(
     (r) => r.url().endsWith("/api/v1/queries") && r.request().method() === "POST",
     { timeout: 180_000 },
@@ -38,7 +38,7 @@ test("overview question, summary and follow-up in the browser", async ({
   page,
 }) => {
   test.skip(
-    process.env.OMNIRAG_E2E_MODEL !== "1",
+    process.env.ADVANCED_RAG_E2E_MODEL !== "1",
     "Requires actual local Ollama.",
   );
   test.setTimeout(420_000);
@@ -97,7 +97,7 @@ test("overview question, summary and follow-up in the browser", async ({
 
 test("clarification flow offers ready documents", async ({ page }) => {
   test.skip(
-    process.env.OMNIRAG_E2E_MODEL !== "1",
+    process.env.ADVANCED_RAG_E2E_MODEL !== "1",
     "Requires actual local Ollama.",
   );
   test.setTimeout(420_000);
@@ -107,7 +107,7 @@ test("clarification flow offers ready documents", async ({ page }) => {
     (readiness.retrieval?.documents?.ready ?? 0) < 2,
     "Needs at least two ready documents.",
   );
-  await page.getByLabel("Ask your workspace").fill("Tell me about this document.");
+  await page.getByLabel("Ask your documents").fill("Tell me about this document.");
   const pending = page.waitForResponse(
     (r) => r.url().endsWith("/api/v1/queries") && r.request().method() === "POST",
     { timeout: 120_000 },
@@ -143,7 +143,7 @@ test("refresh preserves context and clarification uses the chosen document", asy
   const queries: any[] = [];
   let refreshes = 0;
   await page.route("**/api/v1/documents", route => { refreshes++; return route.fulfill({ json: docs }); });
-  await page.route("**/api/v1/history", route => route.fulfill({ json: [] }));
+  await page.route("**/api/v1/conversations", route => route.fulfill({ json: [] }));
   await page.route("**/api/v1/documents/*/summary?*", route => route.fulfill({ json: { status: "ready", created_at: 1, content: { summary: "Overview", key_points: [{ text: "Persistent point", pages: [] }] } } }));
   await page.route("**/api/v1/queries", async route => {
     const body = route.request().postDataJSON(); queries.push(body);
@@ -184,10 +184,20 @@ test("late summaries cannot overwrite a new document selection", async ({ page }
   const gate = new Promise<void>(resolve => { release = resolve; });
   let started = false;
   await page.route("**/api/v1/documents", route => route.fulfill({ json: docs }));
-  await page.route("**/api/v1/history", route => route.fulfill({ json: [] }));
+  await page.route("**/api/v1/conversations", route => route.fulfill({ json: [] }));
   await page.route("**/api/v1/documents/*/summary**", async route => {
-    if (route.request().method() === "POST") { started = true; await gate; }
-    await route.fulfill({ json: { status: "ready", created_at: 1, content: { summary: route.request().method() === "POST" ? "Stale A summary" : "Current overview", sections: [] } } });
+    if (route.request().method() === "POST") {
+      started = true;
+      await gate;
+      await route.fulfill({ json: {
+        id: "stale-summary", conversation_id: "stale-summary", question: "Summarize detailed",
+        status: "answered", summary: { summary: "Stale A summary", sections: [] },
+      } });
+      return;
+    }
+    await route.fulfill({ json: {
+      status: "ready", created_at: 1, content: { summary: "Current overview", sections: [] },
+    } });
   });
   await page.goto("/");
   await page.getByLabel("Document scope").selectOption("a");
@@ -199,4 +209,34 @@ test("late summaries cannot overwrite a new document selection", async ({ page }
   await expect(page.getByLabel("Document overview")).toContainText("About b.pdf");
   await expect(page.getByLabel("Document overview")).not.toContainText("Stale A summary");
   await expect(page.getByRole("button", { name: "Summarize document" })).toBeEnabled();
+});
+
+test("manual document summary displays the server response and is saved", async ({ page, request }) => {
+  test.skip(process.env.ADVANCED_RAG_E2E_MODEL !== "1", "Requires local Ollama.");
+  const name = "manual-summary.txt";
+  const text = "The archive contains a catalog of 42 records. Staff review the catalog monthly.";
+  const upload = await request.post("/api/v1/documents", {
+    multipart: { file: { name, mimeType: "text/plain", buffer: Buffer.from(text) } },
+  });
+  expect(upload.status()).toBe(202);
+  const { document } = await upload.json();
+  await page.goto("/");
+  await page.getByRole("button", { name: `View text of ${name}` }).click();
+  await expect(page.getByLabel("Source viewer")).toContainText(text);
+  await page.getByRole("button", { name: "Close source" }).click();
+  await page.getByLabel("Document scope").selectOption(document.id);
+  await page.getByRole("button", { name: "Ask a question", exact: true }).click();
+  await expect(page.getByLabel("Ask your documents")).toBeFocused();
+  const submitted = page.waitForResponse(
+    (r) => r.request().method() === "POST" && r.url().endsWith("/summary"),
+    { timeout: 120_000 },
+  );
+  await page.getByRole("button", { name: "Summarize document" }).click();
+  const response = await submitted;
+  expect(response.status(), await response.text()).toBe(200);
+  const summary = await response.json();
+  await expect(page.getByRole("heading", { name: "Detailed summary" })).toBeVisible();
+  const saved = await request.get(`/api/v1/conversations/${summary.conversation_id}`);
+  expect(saved.ok()).toBe(true);
+  expect((await saved.json())[0].summary).toEqual(summary.summary);
 });
