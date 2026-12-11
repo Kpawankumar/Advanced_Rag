@@ -70,3 +70,7 @@ Open [the workspace](http://127.0.0.1:5173). The private macOS installation serv
 Choose **Documents** on narrow screens, upload a source, and wait for indexing. In **Knowledge Assistant**, choose a document or search the whole index, then open a citation to inspect the source. Switch modes from the header. Use **New chat** to begin a separate conversation. Open **Chat history** to resume or delete a saved thread.
 
 See [README1.md](README1.md) for architecture, data flow, verification commands, and limitations.
+
+
+# direct run
+& ".\Open Advanced Rag.bat"
