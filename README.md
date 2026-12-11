@@ -72,5 +72,21 @@ Choose **Documents** on narrow screens, upload a source, and wait for indexing. 
 See [README1.md](README1.md) for architecture, data flow, verification commands, and limitations.
 
 
+
+# basic setup for individual server to run
+Terminal 1 — Ollama
+ollama serve
+
+If Ollama is already running, skip this step.
+Terminal 2 — Backend (FastAPI)
+uv run --locked uvicorn omnirag.main:app --host 127.0.0.1 --port 8000
+
+Terminal 3 — Ingestion Worker
+uv run --locked python -m omnirag.worker
+
+This handles document processing and indexing.
+Terminal 4 — Frontend (React)
+npm.cmd --prefix frontend run dev
+
 # direct run
 & ".\Open Advanced Rag.bat"
