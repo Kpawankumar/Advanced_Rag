@@ -126,6 +126,13 @@ def create_app(
     settings: Settings | None = None, gateway=None, index=None, coding_gateway=None
 ) -> FastAPI:
     settings = settings or Settings()
+    render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME")
+    if (render_host or settings.public_origin) and (
+        not settings.auth_enabled
+        or not settings.public_origin
+        or settings.public_origin.scheme != "https"
+    ):
+        raise ValueError("Hosted mode requires owner authentication and an HTTPS frontend origin.")
     gateway = gateway or OllamaGateway(settings)
     coding_gateway = coding_gateway or build_gateway(settings)
     coding_service = CodingService(settings, coding_gateway)
@@ -140,6 +147,9 @@ def create_app(
         initialize(settings.database)
         if settings.auth_enabled:
             auth_store.initialize()
+            password = os.environ.get("ADVANCED_RAG_INITIAL_OWNER_PASSWORD")
+            if settings.public_origin and password and not auth_store.configured():
+                auth_store.set_password(password)
         if index:
             index.start()
         try:
@@ -150,10 +160,16 @@ def create_app(
 
     app = FastAPI(title="Advanced Rag", version="0.5.0", lifespan=lifespan)
     install_auth(app, settings, auth_store)
-    app.add_middleware(LocalRequestGuard, max_bytes=settings.upload_max_mb * 1024 * 1024 + 65536)
+    origins = {str(settings.public_origin).rstrip("/")} if settings.public_origin else None
     app.add_middleware(
-        TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
+        LocalRequestGuard, max_bytes=settings.upload_max_mb * 1024 * 1024 + 65536, origins=origins
     )
+    hosts = ["localhost", "127.0.0.1", "testserver"]
+    if render_host:
+        hosts.append(render_host)
+    if settings.public_origin:
+        hosts.append(settings.public_origin.host)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=hosts)
 
     @app.exception_handler(sqlite3.OperationalError)
     async def database_error(_request: Request, _exc: sqlite3.OperationalError):
@@ -344,9 +360,7 @@ def create_app(
                 )
             ]
         pdf_path = settings.uploads / f"{document_id}.pdf"
-        kind = (
-            "url" if row["source_url"] else "pdf" if pdf_path.is_file() else "text"
-        )
+        kind = "url" if row["source_url"] else "pdf" if pdf_path.is_file() else "text"
         return {
             **public_document(row),
             "kind": kind,
@@ -496,9 +510,7 @@ def create_app(
         if not index:
             fail(503, "RETRIEVAL_DISABLED", "Semantic search is disabled. Select keyword search.")
         try:
-            return index.search(
-                effective_question, scope, mode, effective_limit
-            ), mode
+            return index.search(effective_question, scope, mode, effective_limit), mode
         except RetrievalError as exc:
             fail(exc.status, exc.code, exc.message)
 
@@ -559,8 +571,9 @@ def create_app(
         if grounded:
             return validate_grounded(draft, evidence, question, attribute)
         return validate_citations(
-            draft, evidence, extractive=getattr(gateway, "answer_strategy", None)
-            == "extractive_source_binding"
+            draft,
+            evidence,
+            extractive=getattr(gateway, "answer_strategy", None) == "extractive_source_binding",
         ), {}
 
     def summary_result(document_id, doc_name, content, coverage, cached, started, question):
@@ -888,8 +901,7 @@ def create_app(
                     "evidence": [],
                     "candidates": ready,
                     "verification": "clarification",
-                    "retrieval_mode": body.retrieval_mode
-                    or settings.default_retrieval_mode,
+                    "retrieval_mode": body.retrieval_mode or settings.default_retrieval_mode,
                     "retrieval_collection": None,
                     "model": None,
                     "timings": {
@@ -962,9 +974,7 @@ def create_app(
         retrieval_question = body.question
         if body.conversation and not is_overview:
             last = body.conversation[-1]
-            retrieval_question = (
-                f"{body.question} {last.question} {last.answer[:300]}".strip()
-            )
+            retrieval_question = f"{body.question} {last.question} {last.answer[:300]}".strip()
             usage_expanded = True
         else:
             usage_expanded = False
@@ -972,16 +982,16 @@ def create_app(
             evidence, coverage = coverage_evidence(scope)
             mode = "coverage"
         else:
-            evidence, mode = search_evidence(
-                body, scope, limit, question=retrieval_question
-            )
+            evidence, mode = search_evidence(body, scope, limit, question=retrieval_question)
         retrieval_ms = (time.perf_counter() - started) * 1000
         claims, usage, status = [], {}, "no_relevant_passage"
         reason, suggestion, missing_information = "", "", ""
         generation_ms = 0.0
         requested_records = record_codes(body.question)
         if (
-            evidence and grounded and requested_records
+            evidence
+            and grounded
+            and requested_records
             and is_personal_record_question(body.question, requested_records)
             and not any(requested_records & record_codes(row["text"]) for row in evidence)
         ):
@@ -989,7 +999,9 @@ def create_app(
             reason = "The retrieved passages do not contain that record identifier."
             usage = {"model_called": False, "asked_record_absent": True}
         elif (
-            evidence and grounded and _question_asks_cost(body.question)
+            evidence
+            and grounded
+            and _question_asks_cost(body.question)
             and not any(mentions_price(passage["text"]) for passage in evidence)
         ):
             status = "unsupported_question"
@@ -1011,10 +1023,10 @@ def create_app(
                         usage.update(claim_usage)
                         break
                     except GenerationError as exc:
-                        if (
-                            validation_attempt == 0
-                            and exc.code in {"INVALID_CITATION", "MODEL_INVALID_OUTPUT"}
-                        ):
+                        if validation_attempt == 0 and exc.code in {
+                            "INVALID_CITATION",
+                            "MODEL_INVALID_OUTPUT",
+                        }:
                             # One bounded regeneration when the first response failed
                             # source validation; repeated failures still withhold.
                             continue
@@ -1040,9 +1052,7 @@ def create_app(
                         "The document has no record of that exact identifier; the "
                         "retrieved passages concern other records."
                     )
-                    suggestion = (
-                        "Check the identifier, or confirm the right document is selected."
-                    )
+                    suggestion = "Check the identifier, or confirm the right document is selected."
                 elif grounded and usage.get("record_gate_withheld"):
                     status = "unsupported_question"
                     claims = []
@@ -1078,8 +1088,10 @@ def create_app(
                             "If a record of this case exists, check that the right "
                             "document is selected."
                         )
-                    elif grounded and _question_asks_cost(body.question) and not any(
-                        mentions_price(claim["text"]) for claim in claims
+                    elif (
+                        grounded
+                        and _question_asks_cost(body.question)
+                        and not any(mentions_price(claim["text"]) for claim in claims)
                     ):
                         # The requested attribute is a cost, but no kept claim states
                         # one: a duration or policy answer would substitute attributes.
@@ -1121,9 +1133,7 @@ def create_app(
                     status = "unsupported_question"
                     missing_information = getattr(draft, "missing_information", "") or ""
                     if not grounded and usage.get("record_gate_withheld"):
-                        reason = (
-                            "The evidence check did not find the requested individual record."
-                        )
+                        reason = "The evidence check did not find the requested individual record."
                     elif not grounded and usage.get("subject_scope_withheld"):
                         reason = (
                             "The retrieved sources did not match the named subject or "
@@ -1145,9 +1155,7 @@ def create_app(
             except GenerationError as exc:
                 if exc.code in {"INVALID_CITATION", "MODEL_INVALID_OUTPUT"}:
                     status = "generation_failed" if grounded else "unsupported_question"
-                    reason = (
-                        "The model's answer failed source validation and was withheld."
-                    )
+                    reason = "The model's answer failed source validation and was withheld."
                     suggestion = "Try rephrasing the question or asking again."
                 elif exc.code == "MODEL_TRUNCATED":
                     status = "generation_failed"
@@ -1189,9 +1197,7 @@ def create_app(
             "reason": reason,
             "claims": claims,
             "evidence": evidence,
-            "verification": "grounded_citation_v1"
-            if grounded
-            else "extractive_source_binding",
+            "verification": "grounded_citation_v1" if grounded else "extractive_source_binding",
             "retrieval_mode": mode,
             "retrieval_collection": (
                 index.collection if index and mode not in {"bm25", "coverage"} else None

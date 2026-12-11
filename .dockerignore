@@ -1,0 +1,10 @@
+**
+!pyproject.toml
+!uv.lock
+!backend/
+!backend/omnirag/
+!backend/omnirag/*.py
+!models/
+!models/retrieval.lock.json
+!scripts/
+!scripts/start-render.sh

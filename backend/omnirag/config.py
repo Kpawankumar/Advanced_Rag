@@ -10,6 +10,7 @@ class Settings(BaseSettings):
 
     data_dir: Path = Path("data/local")
     auth_enabled: bool = False
+    public_origin: HttpUrl | None = None
     serve_frontend: bool = False
     frontend_dist: Path = Path("frontend/dist")
     ollama_base_url: HttpUrl = HttpUrl("http://127.0.0.1:11434")

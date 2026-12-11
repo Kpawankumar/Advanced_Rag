@@ -191,6 +191,7 @@ class PasswordInput(BaseModel):
 
 
 def install_auth(app, settings, store):
+    origins = {str(settings.public_origin).rstrip("/")} if settings.public_origin else ORIGINS
     if settings.auth_enabled:
         app.add_middleware(OwnerGuard, store=store)
 
@@ -217,7 +218,7 @@ def install_auth(app, settings, store):
             raise HTTPException(404)
         # Mandatory JSON custom header also protects clients without an Origin header.
         if (
-            request.headers.get("origin") not in ORIGINS | {None}
+            request.headers.get("origin") not in origins | {None}
             or request.headers.get("x-advanced-rag-login") != "1"
         ):
             return denied(403, "ORIGIN_DENIED", "Sign in from the local workspace.")
@@ -237,7 +238,7 @@ def install_auth(app, settings, store):
             max_age=28800,
             httponly=True,
             samesite="strict",
-            secure=False,
+            secure=bool(settings.public_origin),
             path="/",
         )
         return response
